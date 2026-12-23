@@ -30,7 +30,7 @@
 #include <Update.h>
 
 // ---------------- constants ----------------
-static const char* FW_VERSION = "1.11.2";
+static const char* FW_VERSION = "1.11.3";
 static const char* TZ_DEFAULT = "CET-1CEST,M3.5.0,M10.5.0/3";  // Europe/Paris
 static const time_t MIN_VALID_EPOCH = 1700000000;
 
@@ -1215,6 +1215,30 @@ static void handlePortalRoot() {
   webServer.send(200, "text/html; charset=utf-8", buildPortalPage());
 }
 
+static void handleStatus() {
+  JsonDocument doc;
+  doc["fw"] = FW_VERSION;
+  doc["zone"] = cfg.zone;
+  doc["now"] = (long)time(nullptr);
+  doc["sleep"] = cfg.sleepEnabled;
+  doc["autodisc"] = cfg.autoDiscover;
+  doc["mqtt"] = mqttClient.connected();
+  doc["sync_busy"] = syncBusy;
+  JsonArray arr = doc["clocks"].to<JsonArray>();
+  for (uint8_t i = 0; i < cfg.clockCount; i++) {
+    JsonObject o = arr.add<JsonObject>();
+    o["label"] = cfg.clocks[i].label;
+    o["mac"] = cfg.clocks[i].mac;
+    o["ok"] = clockStates[i].ok;
+    o["rssi"] = clockStates[i].rssi;
+    o["last"] = (long)clockStates[i].lastEpoch;
+    if (clockStates[i].error.length()) o["error"] = clockStates[i].error;
+  }
+  String out;
+  serializeJson(doc, out);
+  webServer.send(200, "application/json", out);
+}
+
 // ---------------- HTTP OTA ----------------
 static bool otaDenied = false;
 static bool otaAccepted = false;
@@ -1430,6 +1454,7 @@ static void runPortal() {
   webServer.on("/scan", HTTP_GET, handlePortalScan);
   webServer.on("/sync", HTTP_POST, handlePortalSync);
   webServer.on("/update", HTTP_POST, handleOtaComplete, handleOtaUpload);
+  webServer.on("/status", HTTP_GET, handleStatus);
   webServer.onNotFound([]() {
     String url = String("http://") + WiFi.softAPIP().toString() + "/";
     webServer.sendHeader("Location", url, true);
@@ -1511,6 +1536,7 @@ void setup() {
   webServer.on("/scan", HTTP_GET, handlePortalScan);
   webServer.on("/sync", HTTP_POST, handlePortalSync);
   webServer.on("/update", HTTP_POST, handleOtaComplete, handleOtaUpload);
+  webServer.on("/status", HTTP_GET, handleStatus);
   webServer.onNotFound([]() {
     webServer.send(404, "text/plain", "not found");
   });

@@ -18,6 +18,7 @@ du M5StickC Plus / Plus2, d'après le protocole de <https://saso5.github.io/LYWS
 - Écran M5 (interface en anglais) : IP, heure, résultat par horloge (OK/KO + RSSI + heure de synchro), état MQTT. Au-delà de 5 horloges, l'écran pagine automatiquement (5 par page, 4 s par page). Extinction auto après 15 s sans activité (rallumage par bouton A/B ou événement MQTT).
 - **MQTT** optionnel (désactivé si host vide) : voir la section MQTT ci-dessous.
 - Page web : bouton **Sync now** (déclenche une synchro de toutes les horloges, uniquement en mode normal ; réponse 409 en mode portail / synchro en cours / aucune horloge), champ **Auto sync times**, cases **Auto sync days**, **Deep sleep between scheduled syncs** et **Auto-discover all LYWSD02 before each sync**, version du firmware affichée, protection OTA optionnelle.
+- `GET /status` : état JSON instantané (fw, now, sleep, autodisc, mqtt, sync_busy, `clocks[]` avec label/mac/ok/rssi/last/error). Utile pour vérifier sans écran ni série.
 - 10 horloges max par stick ; scan BLE 30 s max par horloge avec **arrêt anticipé** dès qu'elle est vue ; retry ×3 par horloge.
 
 ## Protocole BLE (référence)
@@ -49,7 +50,7 @@ En fonctionnement normal (Wi-Fi connecté), la **même page de configuration est
 Exemple de statut :
 
 ~~~json
-{"zone":"salon","fw":"1.11.2","ip":"192.168.x.x","uptime_s":3600,"now":1766520000,"clocks":[{"label":"Salon","mac":"aa:bb:cc:dd:ee:ff","ok":true,"rssi":-62,"last":1766520000}]}
+{"zone":"salon","fw":"1.11.3","ip":"192.168.x.x","uptime_s":3600,"now":1766520000,"clocks":[{"label":"Salon","mac":"aa:bb:cc:dd:ee:ff","ok":true,"rssi":-62,"last":1766520000}]}
 ~~~
 
 ### Commandes MQTT disponibles
@@ -83,20 +84,20 @@ pio run -e m5stickc-plus2 -t upload   # stick branché en USB-C
 - **M5StickC Plus2** : SoC ESP32-PICO-V3-02, 8 Mo flash + 2 Mo PSRAM, écran 135×240 ST7789V2, boutons A/B + bouton alim, IMU MPU6886, micro/buzzer/RTC BM8563, **pas d'AXP192** (alim différente). Variante board locale `boards/m5stickc-plus2.json` (`m5stack_stickc_plus2`, `-DARDUINO_M5STICK_C_PLUS2`) et `fallback_board = board_M5StickCPlus2` forcé dans `setup()` (M5Unified 0.3.1 ne détecte pas toujours la carte). Le firmware n'utilise ni IMU, ni micro, ni PSRAM ; le buzzer du Plus2 est piloté directement en LEDC (GPIO2).
 - Plateforme : pioarduino `55.03.312` (Arduino 3.3.12 / ESP-IDF 5.5), board locale `boards/m5stickc-plus.json` (variante `m5stack_stickc_plus`, `-DARDUINO_M5STICK_C_PLUS` ; le board `m5stick-c` pointe vers un variant supprimé). Tables de partitions OTA locales : `partitions/ota-4m.csv` (Plus : app0/app1 de 0x1C0000) et `partitions/ota-8m.csv` (Plus2 : app0/app1 de 0x300000), NVS 0x9000/0x5000 et otadata 0xe000/0x2000 inchangés.
 - Libs épinglées : M5GFX 0.3.1, NimBLE-Arduino 2.6.1, ArduinoJson 7.4.3, PubSubClient 2.8. **M5Unified 0.3.1 est vendoré dans `lib/M5Unified`** avec l'appel `M5.Rtc.setSystemTimeFromRtc()` commenté : cela retire la référence `mktime()` (897 o d'IRAM) qui faisait déborder `iram0_0_seg` de 360 o (SNTP fait foi pour l'heure).
-- Build vérifié (23/12 21:58), firmware v1.11.2 :
-  - Plus (`m5stick-c`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 81.3 % de l'app0 (1 491 727/1 835 008).
-  - Plus2 (`m5stickc-plus2`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 47.4 % de l'app0 (1 492 419/3 145 728).
-  - v1.9.0 : `strftime()` retiré (formatage manuel par `snprintf`) pour libérer ~2,8 Ko d'IRAM ; deep sleep ESP-IDF. v1.9.1 : lignes horloge vertes/rouges. v1.10.0 : OTA HTTP + partitions OTA. v1.11.0 : auto-découverte LYWSD02, OTA sans mot de passe (protection optionnelle). v1.11.1 : attente de libération du client BLE entre deux horloges + garde `createClient()` nullptr (corrige un crash en auto-découverte). v1.11.2 : fenêtre d'éveil 10 min après réveil bouton/reset.
+- Build vérifié (23/12 22:15), firmware v1.11.3 :
+  - Plus (`m5stick-c`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 81.3 % de l'app0 (1 492 751/1 835 008).
+  - Plus2 (`m5stickc-plus2`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 47.5 % de l'app0 (1 493 515/3 145 728).
+  - v1.9.0 : `strftime()` retiré (formatage manuel par `snprintf`) pour libérer ~2,8 Ko d'IRAM ; deep sleep ESP-IDF. v1.9.1 : lignes horloge vertes/rouges. v1.10.0 : OTA HTTP + partitions OTA. v1.11.0 : auto-découverte LYWSD02, OTA sans mot de passe (protection optionnelle). v1.11.1 : attente de libération du client BLE entre deux horloges + garde `createClient()` nullptr (corrige un crash en auto-découverte). v1.11.2 : fenêtre d'éveil 10 min après réveil bouton/reset. v1.11.3 : endpoint `GET /status` (JSON état des horloges).
 - Binaires prêts :
-  - Plus : `dist/firmware.bin` (1 523 936 o), `dist/firmware.factory.bin` (1 589 472 o), `dist/partitions.bin` (3 072 o).
-  - Plus2 : `dist/plus2/firmware.bin` (1 524 720 o), `dist/plus2/firmware.factory.bin` (1 590 256 o), `dist/plus2/partitions.bin` (3 072 o).
+  - Plus : `dist/firmware.bin` (1 525 104 o), `dist/firmware.factory.bin` (1 590 640 o), `dist/partitions.bin` (3 072 o).
+  - Plus2 : `dist/plus2/firmware.bin` (1 525 952 o), `dist/plus2/firmware.factory.bin` (1 591 488 o), `dist/plus2/partitions.bin` (3 072 o).
   - **Premier flash (ou reset usine)** : le `.factory.bin` (fusionné bootloader + table OTA + app) à l'offset **0x0**. ⚠️ Il écrit 0xFF sur la NVS (0x9000) → configuration effacée.
   - **Mise à jour 1.9.x → 1.10.0** (NVS conservée) : `write_flash 0x8000 partitions.bin 0x10000 firmware.bin` puis `erase_region 0xe000 0x2000` (otadata). Table de partitions et app remplacées, NVS 0x9000-0xE000 intacte.
   - **Mise à jour 1.10.x** : par HTTP OTA (voir ci-dessous), plus besoin de câble.
   - Sur ce montage USB-série, après `write_flash` le stick peut rester en reset : pulser RTS (ou débrancher/rebrancher) si aucun log n'apparaît.
 - Flasher via un autre PC : `esptool.py --chip esp32 --baud 460800 write_flash 0x0 firmware.factory.bin` pour la première installation (ou `pio run -t upload` depuis la Raspberry, qui utilise le 0x10000 et préserve la NVS).
-- SHA256 Plus : `firmware.bin` = `fb7d71aecd691e10b41df1cfa078d23f01887136987827a1db29a0f3bff58eec` ; `firmware.factory.bin` = `ee5d98483f0b769586e9448479801942f02270fcfaaad345cb5450ddd139dbf9` ; `partitions.bin` = `dd2b067d02ea0db7452f8ade65d8e2717f88246098658bd4342ae355114b6831`.
-- SHA256 Plus2 : `firmware.bin` = `b58afe74c42b6908a7e7b4860d346a0780fa25d3bfe1f3d741f65662fdac236b` ; `firmware.factory.bin` = `540da434afb04620cef3ae6e601b4672837ab5e1d49fb2207fecf14b39ab8d4e` ; `partitions.bin` = `a67752ec6219ff63f32ee2416bfa0005ed34d0e6dba59a36eba21f6c666319c5`.
+- SHA256 Plus : `firmware.bin` = `220a9d289e77ff8fafa861a492eae881512f01efd613d8204d82751aea99ad8a` ; `firmware.factory.bin` = `abe8064c109f581f4639f8207499191ec261924b3b4eceaab960aabb4ce0a3a2` ; `partitions.bin` = `dd2b067d02ea0db7452f8ade65d8e2717f88246098658bd4342ae355114b6831`.
+- SHA256 Plus2 : `firmware.bin` = `70158c3902814cabbf18afa2569c244e895ad5786149823a5a2235b0622bf651` ; `firmware.factory.bin` = `e60baecb2e7b77adcbb07060b29abe499f857cd6d1c36a2a2b303073357edf41` ; `partitions.bin` = `a67752ec6219ff63f32ee2416bfa0005ed34d0e6dba59a36eba21f6c666319c5`.
 
 ## HTTP OTA (v1.10.0+)
 
