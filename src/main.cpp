@@ -29,7 +29,7 @@
 #include <esp_sleep.h>
 
 // ---------------- constants ----------------
-static const char* FW_VERSION = "1.9.0";
+static const char* FW_VERSION = "1.9.1";
 static const char* TZ_DEFAULT = "CET-1CEST,M3.5.0,M10.5.0/3";  // Europe/Paris
 static const time_t MIN_VALID_EPOCH = 1700000000;
 
@@ -801,6 +801,12 @@ static void drawStatusScreen() {
   for (int i = first; i < last; i++) {
     const ClockState& st = clockStates[i];
     d.setCursor(4, y); y += 11;
+    // Green row when the clock synced, red when it failed, white before any result.
+    if (st.hasResult) {
+      d.setTextColor(st.ok ? TFT_GREEN : TFT_RED, TFT_BLACK);
+    } else {
+      d.setTextColor(TFT_WHITE, TFT_BLACK);
+    }
     String lbl = cfg.clocks[i].label;
     if (lbl.length() > 10) lbl = lbl.substring(0, 10);
     const char* res = st.hasResult ? (st.ok ? "OK" : "KO") : "..";
