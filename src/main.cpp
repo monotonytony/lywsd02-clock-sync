@@ -27,9 +27,10 @@
 #include <time.h>
 #include <vector>
 #include <esp_sleep.h>
+#include <Update.h>
 
 // ---------------- constants ----------------
-static const char* FW_VERSION = "1.9.1";
+static const char* FW_VERSION = "1.10.0";
 static const char* TZ_DEFAULT = "CET-1CEST,M3.5.0,M10.5.0/3";  // Europe/Paris
 static const time_t MIN_VALID_EPOCH = 1700000000;
 
@@ -59,6 +60,7 @@ struct Config {
   String syncTimes = "03:00";  // heures de synchro auto, HH:MM separees par des virgules
   uint8_t syncDays = 0x7F;  // bits tm_wday : 0=dimanche ... 6=samedi
   bool sleepEnabled = false;  // deep sleep entre deux synchros planifiees
+  String otaPass;  // mot de passe HTTP OTA (vide = OTA desactivee)
   String mqttBase = "lywsd02";  // prefixe des topics : <base>/<zone>/sync|status
   String mqttHost;
   uint16_t mqttPort = 1883;
@@ -333,6 +335,7 @@ static void loadConfig() {
   cfg.syncDays = (uint8_t)(doc["syncDays"] | 0x7F);
   if (cfg.syncDays == 0 || cfg.syncDays > 0x7F) cfg.syncDays = 0x7F;
   cfg.sleepEnabled = doc["sleep"] | false;
+  cfg.otaPass = doc["otaPass"] | "";
   cfg.mqttBase = doc["mqttBase"] | "lywsd02";
   if (cfg.mqttBase.length() == 0) cfg.mqttBase = "lywsd02";
   cfg.mqttBase = slugify(cfg.mqttBase);
@@ -369,6 +372,7 @@ static void saveConfig() {
   doc["syncTimes"] = cfg.syncTimes;
   doc["syncDays"] = cfg.syncDays;
   doc["sleep"] = cfg.sleepEnabled;
+  doc["otaPass"] = cfg.otaPass;
   doc["mqttBase"] = cfg.mqttBase;
   doc["mqttHost"] = cfg.mqttHost;
   doc["mqttPort"] = cfg.mqttPort;
@@ -957,6 +961,7 @@ static String buildPortalPage() {
 <style>body{font-family:sans-serif;margin:16px;max-width:560px}label{display:block;margin:8px 0}input[type=text],input[type=password],input:not([type]){width:100%;padding:8px;box-sizing:border-box}fieldset{margin:14px 0;border:1px solid #999}button{padding:10px 18px;margin-top:10px}.cb{display:flex;gap:8px;align-items:center}pre{white-space:pre-wrap;font-size:13px}details{margin:12px 0}summary{cursor:pointer}.hint{color:#555;font-size:14px}.del{background:#eee}.days{display:flex;flex-wrap:wrap;gap:6px 14px}.days .cb{margin:0}</style>
 </head><body>
 <h2>LYWSD02 &ndash; setup</h2>
+<p class="hint">Firmware v%%FW%%</p>
 <p><button type="button" id="syncBtn" onclick="syncNow()">Sync now</button><span id="syncInfo"></span></p>
 <form method="POST" action="/save">
 <label>Wi-Fi SSID <input name="ssid" value="%%SSID%%"></label>
@@ -971,6 +976,8 @@ static String buildPortalPage() {
 <label>MQTT port <input name="mp" value="%%MP%%"></label>
 <label>MQTT user <input name="mu" value="%%MU%%"></label>
 <label>MQTT password (empty = unchanged) <input type="password" name="mpw" placeholder="unchanged"></label>
+<label>OTA password (empty = unchanged; set it to enable HTTP OTA) <input type="password" name="otapw" placeholder="unchanged"></label>
+<label class="cb"><input type="checkbox" name="otaclear"> Disable HTTP OTA (clear the OTA password)</label>
 <h3>Clocks</h3>
 <p id="hint" class="hint">No clocks configured yet: run the 30 s BLE scan and detected LYWSD02 clocks are added automatically. You can also add one manually.</p>
 <div id="clocks">%%CLOCKS%%</div>
@@ -982,6 +989,13 @@ static String buildPortalPage() {
 </details>
 <details id="seen" style="display:none"><summary>BLE devices seen</summary><pre id="out">-</pre></details>
 <button type="submit">Save and restart</button>
+</form>
+<h3>Firmware update (HTTP OTA)</h3>
+<p class="hint">Upload a firmware.bin built for the OTA partition table. The OTA password must match the saved one.</p>
+<form method="POST" action="/update" enctype="multipart/form-data">
+<label>OTA password <input type="password" name="otapass" autocomplete="off" required></label>
+<label>Firmware (.bin) <input type="file" name="fw" accept=".bin" required></label>
+<button type="submit">Upload and reboot</button>
 </form>
 <script>
 var MAXC=10;
@@ -1058,6 +1072,7 @@ renumber();
 </script>
 </body></html>)HTML";
   page.replace("%%SSID%%", htmlEscape(cfg.wifiSsid));
+  page.replace("%%FW%%", FW_VERSION);
   page.replace("%%ZONE%%", htmlEscape(cfg.zone));
   page.replace("%%TZ%%", tzOptions);
   page.replace("%%SYNC_TIMES%%", htmlEscape(cfg.syncTimes));
@@ -1075,6 +1090,69 @@ static void handlePortalRoot() {
   webServer.send(200, "text/html; charset=utf-8", buildPortalPage());
 }
 
+// ---------------- HTTP OTA ----------------
+static bool otaDenied = false;
+static bool otaAccepted = false;
+static bool otaBegun = false;
+
+static void handleOtaUpload() {
+  HTTPUpload& up = webServer.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    otaDenied = false;
+    otaAccepted = false;
+    otaBegun = false;
+    if (cfg.otaPass.length() == 0 || !webServer.hasArg("otapass") || webServer.arg("otapass") != cfg.otaPass) {
+      otaDenied = true;
+      Serial.println("[OTA] refused: bad password or OTA disabled");
+      return;
+    }
+    if (syncBusy) {
+      Serial.println("[OTA] refused: sync busy");
+      return;
+    }
+    Serial.printf("[OTA] start %s (%lu bytes)\n", up.filename.c_str(), (unsigned long)up.totalSize);
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+      Update.printError(Serial);
+      return;
+    }
+    otaBegun = true;
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!otaBegun) return;
+    if (Update.write(up.buf, up.currentSize) != up.currentSize) {
+      Update.printError(Serial);
+      otaBegun = false;
+      Update.abort();
+      return;
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (!otaBegun) return;
+    if (Update.end(true)) {
+      otaAccepted = true;
+      Serial.printf("[OTA] written %lu bytes, OK\n", (unsigned long)up.totalSize);
+    } else {
+      Update.printError(Serial);
+    }
+    otaBegun = false;
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (otaBegun) Update.abort();
+    otaBegun = false;
+    Serial.println("[OTA] aborted");
+  }
+}
+
+static void handleOtaComplete() {
+  if (otaAccepted) {
+    lastEvent = "OTA OK, rebooting";
+    webServer.send(200, "text/html", "<html><body><h3>Firmware updated. Rebooting...</h3></body></html>");
+    delay(800);
+    ESP.restart();
+  } else if (otaDenied) {
+    webServer.send(403, "text/plain", "OTA disabled or bad password");
+  } else {
+    webServer.send(400, "text/plain", "OTA failed");
+  }
+}
+
 static void handlePortalSave() {
   String ssid = webServer.arg("ssid");
   String pass = webServer.arg("pass");
@@ -1088,6 +1166,7 @@ static void handlePortalSave() {
   String mp = webServer.arg("mp");
   String mu = webServer.arg("mu");
   String mpw = webServer.arg("mpw");
+  String otapw = webServer.arg("otapw");
 
   ssid.trim();
   zone.trim();
@@ -1119,6 +1198,8 @@ static void handlePortalSave() {
   if (port > 0 && port < 65536) cfg.mqttPort = (uint16_t)port;
   cfg.mqttUser = mu;
   if (mpw.length()) cfg.mqttPass = mpw;
+  if (webServer.hasArg("otaclear")) cfg.otaPass = "";
+  else if (otapw.length()) cfg.otaPass = otapw;
 
   cfg.clockCount = 0;
   for (int i = 0; i < MAX_CLOCKS; i++) {
@@ -1216,6 +1297,7 @@ static void runPortal() {
   webServer.on("/save", HTTP_POST, handlePortalSave);
   webServer.on("/scan", HTTP_GET, handlePortalScan);
   webServer.on("/sync", HTTP_POST, handlePortalSync);
+  webServer.on("/update", HTTP_POST, handleOtaComplete, handleOtaUpload);
   webServer.onNotFound([]() {
     String url = String("http://") + WiFi.softAPIP().toString() + "/";
     webServer.sendHeader("Location", url, true);
@@ -1296,6 +1378,7 @@ void setup() {
   webServer.on("/save", HTTP_POST, handlePortalSave);
   webServer.on("/scan", HTTP_GET, handlePortalScan);
   webServer.on("/sync", HTTP_POST, handlePortalSync);
+  webServer.on("/update", HTTP_POST, handleOtaComplete, handleOtaUpload);
   webServer.onNotFound([]() {
     webServer.send(404, "text/plain", "not found");
   });

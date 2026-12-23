@@ -48,7 +48,7 @@ En fonctionnement normal (Wi-Fi connecté), la **même page de configuration est
 Exemple de statut :
 
 ~~~json
-{"zone":"salon","fw":"1.9.0","ip":"192.168.x.x","uptime_s":3600,"now":1766520000,"clocks":[{"label":"Salon","mac":"aa:bb:cc:dd:ee:ff","ok":true,"rssi":-62,"last":1766520000}]}
+{"zone":"salon","fw":"1.10.0","ip":"192.168.x.x","uptime_s":3600,"now":1766520000,"clocks":[{"label":"Salon","mac":"aa:bb:cc:dd:ee:ff","ok":true,"rssi":-62,"last":1766520000}]}
 ~~~
 
 ### Commandes MQTT disponibles
@@ -80,20 +80,33 @@ pio run -e m5stickc-plus2 -t upload   # stick branché en USB-C
 ~~~
 
 - **M5StickC Plus2** : SoC ESP32-PICO-V3-02, 8 Mo flash + 2 Mo PSRAM, écran 135×240 ST7789V2, boutons A/B + bouton alim, IMU MPU6886, micro/buzzer/RTC BM8563, **pas d'AXP192** (alim différente). Variante board locale `boards/m5stickc-plus2.json` (`m5stack_stickc_plus2`, `-DARDUINO_M5STICK_C_PLUS2`) et `fallback_board = board_M5StickCPlus2` forcé dans `setup()` (M5Unified 0.3.1 ne détecte pas toujours la carte). Le firmware n'utilise ni IMU, ni micro, ni PSRAM ; le buzzer du Plus2 est piloté directement en LEDC (GPIO2).
-- Plateforme : pioarduino `55.03.312` (Arduino 3.3.12 / ESP-IDF 5.5), board locale `boards/m5stickc-plus.json` (variante `m5stack_stickc_plus`, `-DARDUINO_M5STICK_C_PLUS` ; le board `m5stick-c` pointe vers un variant supprimé), partition `huge_app.csv` (3 Mo app, pas d'OTA).
+- Plateforme : pioarduino `55.03.312` (Arduino 3.3.12 / ESP-IDF 5.5), board locale `boards/m5stickc-plus.json` (variante `m5stack_stickc_plus`, `-DARDUINO_M5STICK_C_PLUS` ; le board `m5stick-c` pointe vers un variant supprimé). Tables de partitions OTA locales : `partitions/ota-4m.csv` (Plus : app0/app1 de 0x1C0000) et `partitions/ota-8m.csv` (Plus2 : app0/app1 de 0x300000), NVS 0x9000/0x5000 et otadata 0xe000/0x2000 inchangés.
 - Libs épinglées : M5GFX 0.3.1, NimBLE-Arduino 2.6.1, ArduinoJson 7.4.3, PubSubClient 2.8. **M5Unified 0.3.1 est vendoré dans `lib/M5Unified`** avec l'appel `M5.Rtc.setSystemTimeFromRtc()` commenté : cela retire la référence `mktime()` (897 o d'IRAM) qui faisait déborder `iram0_0_seg` de 360 o (SNTP fait foi pour l'heure).
-- Build vérifié (23/12 20:56), firmware v1.9.1 :
-  - Plus (`m5stick-c`) : SUCCESS, RAM 19.6 % (64 224/327 680), Flash 47.0 % (1 479 807/3 145 728).
-  - Plus2 (`m5stickc-plus2`) : SUCCESS, RAM 19.6 % (64 224/327 680), Flash 47.1 % (1 480 415/3 145 728).
-  - v1.9.0 : `strftime()` retiré (formatage manuel `%Y-%m-%d %H:%M:%S` / `%H:%M:%S` / `%H:%M` par `snprintf`) pour libérer ~2,8 Ko d'IRAM et faire tenir le deep sleep ESP-IDF ; calcul des créneaux sans `mktime()`. v1.9.1 : lignes horloge vertes/rouges sur l'écran.
+- Build vérifié (23/12 21:22), firmware v1.10.0 :
+  - Plus (`m5stick-c`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 81.1 % de l'app0 (1 488 255/1 835 008).
+  - Plus2 (`m5stickc-plus2`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 47.3 % de l'app0 (1 489 007/3 145 728).
+  - v1.9.0 : `strftime()` retiré (formatage manuel par `snprintf`) pour libérer ~2,8 Ko d'IRAM ; deep sleep ESP-IDF. v1.9.1 : lignes horloge vertes/rouges. v1.10.0 : OTA HTTP + partitions OTA (affichage version, case de désactivation OTA).
 - Binaires prêts :
-  - Plus : `dist/firmware.bin` (1 511 168 o) et `dist/firmware.factory.bin` (1 576 704 o).
-  - Plus2 : `dist/plus2/firmware.bin` (1 511 856 o) et `dist/plus2/firmware.factory.bin` (1 577 392 o).
-  - **Premier flash** : le `.factory.bin` (fusionné bootloader+partitions+app) à l'offset **0x0**. ⚠️ Il écrit 0xFF sur la zone NVS (0x9000) → **la configuration est effacée**.
-  - **Mise à jour** d'un stick déjà configuré : flasher `firmware.bin` seul à l'offset **0x10000** (`esptool.py write_flash 0x10000 firmware.bin`) → bootloader, table de partitions et **NVS conservés**.
+  - Plus : `dist/firmware.bin` (1 520 288 o), `dist/firmware.factory.bin` (1 585 824 o), `dist/partitions.bin` (3 072 o).
+  - Plus2 : `dist/plus2/firmware.bin` (1 521 120 o), `dist/plus2/firmware.factory.bin` (1 586 656 o), `dist/plus2/partitions.bin` (3 072 o).
+  - **Premier flash (ou reset usine)** : le `.factory.bin` (fusionné bootloader + table OTA + app) à l'offset **0x0**. ⚠️ Il écrit 0xFF sur la NVS (0x9000) → configuration effacée.
+  - **Mise à jour 1.9.x → 1.10.0** (NVS conservée) : `write_flash 0x8000 partitions.bin 0x10000 firmware.bin` puis `erase_region 0xe000 0x2000` (otadata). Table de partitions et app remplacées, NVS 0x9000-0xE000 intacte.
+  - **Mise à jour 1.10.x** : par HTTP OTA (voir ci-dessous), plus besoin de câble.
+  - Sur ce montage USB-série, après `write_flash` le stick peut rester en reset : pulser RTS (ou débrancher/rebrancher) si aucun log n'apparaît.
 - Flasher via un autre PC : `esptool.py --chip esp32 --baud 460800 write_flash 0x0 firmware.factory.bin` pour la première installation (ou `pio run -t upload` depuis la Raspberry, qui utilise le 0x10000 et préserve la NVS).
-- SHA256 Plus : `firmware.bin` = `c508edac727f616fddabdf63938cb4d99109448b228cc49f63f21ca6166422cf` ; `firmware.factory.bin` = `3e27c70f67bf20ed42e6fb71a0a085fd02bd7659d7c1a9ae89656a2736d86e9d`.
-- SHA256 Plus2 : `firmware.bin` = `f995d859cf68e17ed77901ae8b1182c0056add59ca1a53b1a52470a40753b623` ; `firmware.factory.bin` = `b8ec874cb5690962197e810680a0eaceb092f9a5408a2b98edd332014aa1c74e`.
+- SHA256 Plus : `firmware.bin` = `730d6e8f1f37eef2ccb35befadfedd7bd57f516cf2b70943fc24664a2e5767c0` ; `firmware.factory.bin` = `69ac67a4f990b935233054606b0c9ad05f55dc401fc4831ed4ba3c8da2f69e0c` ; `partitions.bin` = `dd2b067d02ea0db7452f8ade65d8e2717f88246098658bd4342ae355114b6831`.
+- SHA256 Plus2 : `firmware.bin` = `69a21c55807e2c8429ea6eac415af2fa4d29138250af3fad5e012db1ecaca502` ; `firmware.factory.bin` = `ccd8bd2795431e540b56fc51d8c37321cb27dcf71dd6c919df3d2c0c0dc50279` ; `partitions.bin` = `a67752ec6219ff63f32ee2416bfa0005ed34d0e6dba59a36eba21f6c666319c5`.
+
+## HTTP OTA (v1.10.0+)
+
+- **Activer** : renseigner « OTA password » dans la page web, puis « Save and restart ». Sans mot de passe, `/update` répond **403** (OTA désactivée). La case « Disable HTTP OTA » efface le mot de passe.
+- **Mettre à jour** : section « Firmware update (HTTP OTA) » de la page (mot de passe + `firmware.bin`), ou :
+  ~~~bash
+  curl -F "otapass=MOTDEPASSE" -F "fw=@dist/plus2/firmware.bin" http://<ip>/update
+  ~~~
+  L'ordre des champs multipart compte : `otapass` avant `fw`.
+- Le stick écrit dans le slot inactif (`app0`/`app1`), vérifie l'image, redémarre et **conserve la NVS**. Réponse 200 « Firmware updated. Rebooting... » ; 403 mauvais mot de passe / OTA désactivée ; 400 échec.
+- HTTP en clair : à réserver au LAN. En deep sleep, OTA seulement pendant une fenêtre d'éveil.
 
 ## Notes terrain
 
@@ -101,6 +114,7 @@ pio run -e m5stickc-plus2 -t upload   # stick branché en USB-C
 - Portée : un stick par zone ; le scanner du portail donne le RSSI réel avant de valider l'emplacement.
 - Hors deep sleep : alimenter en USB en continu (la batterie interne 120 mAh ne tient pas 24 h). En deep sleep, une 18650 (HAT 18650C) devient utile.
 - Deep sleep testé le 23/12 20:36-20:41 sur le Plus2 (créneaux 20:36/20:39, sleep activé) : sleep 130 s → réveil à l'heure, synchro silencieuse, prochain réveil calculé à 86 159 s (≈ 24 h). Config restaurée ensuite (03:00, tous les jours, sleep désactivé). Courant de veille réel non mesuré.
+- **OTA HTTP testée le 23/12 21:27 sur le Plus2** : upload de `firmware.bin` 1 521 120 o en 12,7 s → HTTP 200 → reboot → `[OTA] written 1521120 bytes, OK` → config rechargée (`zone=Home clocks=4`), NVS conservée, page v1.10.0 ; mauvais mot de passe → 403.
 - En deep sleep (Plus2), le réveil manuel se fait par le bouton alimentation (GPIO35). Sur le Plus (AXP192), le timer fonctionne mais le bouton n'est pas armé comme source de réveil par M5Unified.
 - Si le Wi-Fi échoue au boot, le stick bascule automatiquement sur le portail de configuration.
 - Identifiant de build : voir `firmware.bin` généré et le champ `fw` du statut MQTT.
