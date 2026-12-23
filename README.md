@@ -7,7 +7,7 @@ du M5StickC Plus / Plus2, d'après le protocole de <https://saso5.github.io/LYWS
 
 - Au boot : Wi-Fi + SNTP (fuseau réglable dans le portail, défaut Europe/Paris), puis synchro de toutes les horloges configurées.
 - Synchro automatique : heures configurables dans la page web (liste `HH:MM` séparée par des virgules, défaut **03:00**, heure locale) et **jours de la semaine** (cases Lun→Dim, tous cochés par défaut), totalement autonome.
-- **Deep sleep optionnel** (case « Deep sleep between scheduled syncs ») : le stick dort entre deux créneaux, se réveille par timer RTC, fait SNTP + la synchro planifiée, publie le statut MQTT puis se rendort. En mode réveil timer : pas d'allumage d'écran, pas de jingle. Le prochain créneau est recalculé après SNTP à partir des jours + heures cochés (pas de `mktime`, IRAM contrainte). En deep sleep : pas de page web ni de commande MQTT en direct (seulement pendant les fenêtres d'éveil) ; réveil manuel par le bouton alimentation (Plus2, GPIO35). Une fenêtre de 5 min reste éveillée après un boot hors timer (reset / bouton).
+- **Deep sleep optionnel** (case « Deep sleep between scheduled syncs ») : le stick dort entre deux créneaux, se réveille par timer RTC, fait SNTP + la synchro planifiée, publie le statut MQTT puis se rendort. En mode réveil timer : pas d'allumage d'écran, pas de jingle. Le prochain créneau est recalculé après SNTP à partir des jours + heures cochés (pas de `mktime`, IRAM contrainte). En deep sleep : pas de page web ni de commande MQTT en direct (seulement pendant les fenêtres d'éveil) ; réveil manuel par le bouton alimentation (Plus2, GPIO35). Une fenêtre de **10 min** reste éveillée après un boot hors timer (reset / bouton) ; chaque appui A/B la prolonge de 10 min.
 - **Auto-découverte** (case « Auto-discover all LYWSD02 before each sync », désactivée par défaut) : avant chaque synchro complète (boot, créneau, bouton A, MQTT `all`), un scan BLE global de 30 s collecte tous les LYWSD02 qui s'annoncent, ajoute les nouveaux à la config (nom + MAC, unité « do not change ») et **sauvegarde la NVS** ; les horloges configurées mais absentes du scan passent KO « not found (scan) ». Les 10 horloges max restent la limite. Effet de bord : une horloge retirée de la liste revient au prochain scan, et une horloge d'un voisin à portée serait ajoutée.
 - Bouton **A** : synchro manuelle ; l'écran s'allume, affiche la progression (« Manual synchronization in progress », OK/KO + RSSI par horloge) puis « Synchronization complete » avec **jingle item-get Zelda** (buzzer du Plus2 uniquement), puis l'écran s'éteint après 15 s.
 - Synchro déclenchée par **MQTT** ou par le bouton **Sync now** de la page web : même séquence, avec « Synchronization via MQTT in progress » / « Web synchronization in progress » ; l'écran s'allume et s'éteint tout seul.
@@ -49,7 +49,7 @@ En fonctionnement normal (Wi-Fi connecté), la **même page de configuration est
 Exemple de statut :
 
 ~~~json
-{"zone":"salon","fw":"1.11.1","ip":"192.168.x.x","uptime_s":3600,"now":1766520000,"clocks":[{"label":"Salon","mac":"aa:bb:cc:dd:ee:ff","ok":true,"rssi":-62,"last":1766520000}]}
+{"zone":"salon","fw":"1.11.2","ip":"192.168.x.x","uptime_s":3600,"now":1766520000,"clocks":[{"label":"Salon","mac":"aa:bb:cc:dd:ee:ff","ok":true,"rssi":-62,"last":1766520000}]}
 ~~~
 
 ### Commandes MQTT disponibles
@@ -83,10 +83,10 @@ pio run -e m5stickc-plus2 -t upload   # stick branché en USB-C
 - **M5StickC Plus2** : SoC ESP32-PICO-V3-02, 8 Mo flash + 2 Mo PSRAM, écran 135×240 ST7789V2, boutons A/B + bouton alim, IMU MPU6886, micro/buzzer/RTC BM8563, **pas d'AXP192** (alim différente). Variante board locale `boards/m5stickc-plus2.json` (`m5stack_stickc_plus2`, `-DARDUINO_M5STICK_C_PLUS2`) et `fallback_board = board_M5StickCPlus2` forcé dans `setup()` (M5Unified 0.3.1 ne détecte pas toujours la carte). Le firmware n'utilise ni IMU, ni micro, ni PSRAM ; le buzzer du Plus2 est piloté directement en LEDC (GPIO2).
 - Plateforme : pioarduino `55.03.312` (Arduino 3.3.12 / ESP-IDF 5.5), board locale `boards/m5stickc-plus.json` (variante `m5stack_stickc_plus`, `-DARDUINO_M5STICK_C_PLUS` ; le board `m5stick-c` pointe vers un variant supprimé). Tables de partitions OTA locales : `partitions/ota-4m.csv` (Plus : app0/app1 de 0x1C0000) et `partitions/ota-8m.csv` (Plus2 : app0/app1 de 0x300000), NVS 0x9000/0x5000 et otadata 0xe000/0x2000 inchangés.
 - Libs épinglées : M5GFX 0.3.1, NimBLE-Arduino 2.6.1, ArduinoJson 7.4.3, PubSubClient 2.8. **M5Unified 0.3.1 est vendoré dans `lib/M5Unified`** avec l'appel `M5.Rtc.setSystemTimeFromRtc()` commenté : cela retire la référence `mktime()` (897 o d'IRAM) qui faisait déborder `iram0_0_seg` de 360 o (SNTP fait foi pour l'heure).
-- Build vérifié (23/12 21:48), firmware v1.11.1 :
-  - Plus (`m5stick-c`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 81.3 % de l'app0 (1 491 723/1 835 008).
-  - Plus2 (`m5stickc-plus2`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 47.4 % de l'app0 (1 492 415/3 145 728).
-  - v1.9.0 : `strftime()` retiré (formatage manuel par `snprintf`) pour libérer ~2,8 Ko d'IRAM ; deep sleep ESP-IDF. v1.9.1 : lignes horloge vertes/rouges. v1.10.0 : OTA HTTP + partitions OTA. v1.11.0 : auto-découverte LYWSD02, OTA sans mot de passe (protection optionnelle). v1.11.1 : attente de libération du client BLE entre deux horloges + garde `createClient()` nullptr (corrige un crash en auto-découverte).
+- Build vérifié (23/12 21:58), firmware v1.11.2 :
+  - Plus (`m5stick-c`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 81.3 % de l'app0 (1 491 727/1 835 008).
+  - Plus2 (`m5stickc-plus2`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 47.4 % de l'app0 (1 492 419/3 145 728).
+  - v1.9.0 : `strftime()` retiré (formatage manuel par `snprintf`) pour libérer ~2,8 Ko d'IRAM ; deep sleep ESP-IDF. v1.9.1 : lignes horloge vertes/rouges. v1.10.0 : OTA HTTP + partitions OTA. v1.11.0 : auto-découverte LYWSD02, OTA sans mot de passe (protection optionnelle). v1.11.1 : attente de libération du client BLE entre deux horloges + garde `createClient()` nullptr (corrige un crash en auto-découverte). v1.11.2 : fenêtre d'éveil 10 min après réveil bouton/reset.
 - Binaires prêts :
   - Plus : `dist/firmware.bin` (1 523 936 o), `dist/firmware.factory.bin` (1 589 472 o), `dist/partitions.bin` (3 072 o).
   - Plus2 : `dist/plus2/firmware.bin` (1 524 720 o), `dist/plus2/firmware.factory.bin` (1 590 256 o), `dist/plus2/partitions.bin` (3 072 o).
@@ -95,8 +95,8 @@ pio run -e m5stickc-plus2 -t upload   # stick branché en USB-C
   - **Mise à jour 1.10.x** : par HTTP OTA (voir ci-dessous), plus besoin de câble.
   - Sur ce montage USB-série, après `write_flash` le stick peut rester en reset : pulser RTS (ou débrancher/rebrancher) si aucun log n'apparaît.
 - Flasher via un autre PC : `esptool.py --chip esp32 --baud 460800 write_flash 0x0 firmware.factory.bin` pour la première installation (ou `pio run -t upload` depuis la Raspberry, qui utilise le 0x10000 et préserve la NVS).
-- SHA256 Plus : `firmware.bin` = `89265c28cb3cb2b8f33cbab0e78199c3446874831d4a279bb30a83deff518047` ; `firmware.factory.bin` = `5f7bd1af43b9de6cbc3fee1ce8c3be2d679251004e98cdd54851a727ff1ecb67` ; `partitions.bin` = `dd2b067d02ea0db7452f8ade65d8e2717f88246098658bd4342ae355114b6831`.
-- SHA256 Plus2 : `firmware.bin` = `62785de67b453963d3a98a193e484a272bc6f2eeeb2c4f68b83b029731ee0976` ; `firmware.factory.bin` = `c402949b897378b7ef2e203362a77a3a26fcbd3e853ab71dc15e390c2c6ffcdc` ; `partitions.bin` = `a67752ec6219ff63f32ee2416bfa0005ed34d0e6dba59a36eba21f6c666319c5`.
+- SHA256 Plus : `firmware.bin` = `fb7d71aecd691e10b41df1cfa078d23f01887136987827a1db29a0f3bff58eec` ; `firmware.factory.bin` = `ee5d98483f0b769586e9448479801942f02270fcfaaad345cb5450ddd139dbf9` ; `partitions.bin` = `dd2b067d02ea0db7452f8ade65d8e2717f88246098658bd4342ae355114b6831`.
+- SHA256 Plus2 : `firmware.bin` = `b58afe74c42b6908a7e7b4860d346a0780fa25d3bfe1f3d741f65662fdac236b` ; `firmware.factory.bin` = `540da434afb04620cef3ae6e601b4672837ab5e1d49fb2207fecf14b39ab8d4e` ; `partitions.bin` = `a67752ec6219ff63f32ee2416bfa0005ed34d0e6dba59a36eba21f6c666319c5`.
 
 ## HTTP OTA (v1.10.0+)
 

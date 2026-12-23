@@ -30,7 +30,7 @@
 #include <Update.h>
 
 // ---------------- constants ----------------
-static const char* FW_VERSION = "1.11.1";
+static const char* FW_VERSION = "1.11.2";
 static const char* TZ_DEFAULT = "CET-1CEST,M3.5.0,M10.5.0/3";  // Europe/Paris
 static const time_t MIN_VALID_EPOCH = 1700000000;
 
@@ -107,7 +107,7 @@ static String lastEvent = "Booting";
 static String apSsid;
 static bool wokeFromTimer = false;
 static bool silentWake = false;  // reveil timer : pas d'ecran, pas de jingle
-static uint32_t stayAwakeUntilMs = 0;  // apres un reveil bouton / reset : fenetre de 5 min
+static uint32_t stayAwakeUntilMs = 0;  // apres un reveil bouton / reset : fenetre de 10 min
 
 // ---------------- helpers ----------------
 static String normalizeMac(String s) {
@@ -1466,7 +1466,7 @@ void setup() {
   M5.begin(m5cfg);
   wokeFromTimer = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER);
   silentWake = wokeFromTimer;  // scheduled wake: stay dark and quiet
-  if (!wokeFromTimer) stayAwakeUntilMs = millis() + 300000UL;  // button/reset: 5 min awake
+  if (!wokeFromTimer) stayAwakeUntilMs = millis() + 600000UL;  // button/reset: 10 min awake
   M5.Display.setRotation(1);
   M5.Display.setBrightness(SCREEN_BRIGHTNESS);
   if (silentWake) {
@@ -1529,12 +1529,12 @@ void loop() {
   }
   if (M5.BtnB.wasPressed()) {
     silentWake = false;
-    stayAwakeUntilMs = millis() + 300000UL;
+    stayAwakeUntilMs = millis() + 600000UL;
     wakeScreen();
   }
   if (M5.BtnA.wasPressed()) {
     silentWake = false;
-    stayAwakeUntilMs = millis() + 300000UL;
+    stayAwakeUntilMs = millis() + 600000UL;
     wakeScreen();
     pendingSyncMask |= clocksMaskAll();
     pendingSource = SRC_MANUAL;
