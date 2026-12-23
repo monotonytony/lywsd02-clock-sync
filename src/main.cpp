@@ -30,7 +30,7 @@
 #include <Update.h>
 
 // ---------------- constants ----------------
-static const char* FW_VERSION = "1.10.0";
+static const char* FW_VERSION = "1.11.1";
 static const char* TZ_DEFAULT = "CET-1CEST,M3.5.0,M10.5.0/3";  // Europe/Paris
 static const time_t MIN_VALID_EPOCH = 1700000000;
 
@@ -60,7 +60,8 @@ struct Config {
   String syncTimes = "03:00";  // heures de synchro auto, HH:MM separees par des virgules
   uint8_t syncDays = 0x7F;  // bits tm_wday : 0=dimanche ... 6=samedi
   bool sleepEnabled = false;  // deep sleep entre deux synchros planifiees
-  String otaPass;  // mot de passe HTTP OTA (vide = OTA desactivee)
+  bool autoDiscover = false;  // scan global LYWSD02 + ajout incremental avant chaque synchro complete
+  String otaPass;  // mot de passe HTTP OTA optionnel (vide = OTA ouverte sur le LAN)
   String mqttBase = "lywsd02";  // prefixe des topics : <base>/<zone>/sync|status
   String mqttHost;
   uint16_t mqttPort = 1883;
@@ -335,6 +336,7 @@ static void loadConfig() {
   cfg.syncDays = (uint8_t)(doc["syncDays"] | 0x7F);
   if (cfg.syncDays == 0 || cfg.syncDays > 0x7F) cfg.syncDays = 0x7F;
   cfg.sleepEnabled = doc["sleep"] | false;
+  cfg.autoDiscover = doc["autodisc"] | false;
   cfg.otaPass = doc["otaPass"] | "";
   cfg.mqttBase = doc["mqttBase"] | "lywsd02";
   if (cfg.mqttBase.length() == 0) cfg.mqttBase = "lywsd02";
@@ -372,6 +374,7 @@ static void saveConfig() {
   doc["syncTimes"] = cfg.syncTimes;
   doc["syncDays"] = cfg.syncDays;
   doc["sleep"] = cfg.sleepEnabled;
+  doc["autodisc"] = cfg.autoDiscover;
   doc["otaPass"] = cfg.otaPass;
   doc["mqttBase"] = cfg.mqttBase;
   doc["mqttHost"] = cfg.mqttHost;
@@ -473,20 +476,68 @@ static bool scanForMac(const String& mac, uint32_t scanMs, ScanHit& hit) {
   return true;
 }
 
-// One sync attempt for a clock (scan + connect + write).
-// Now is UTC epoch.
-static bool syncClockOnce(uint8_t index, time_t now, int tzHours, String& errOut, int& rssiOut) {
-  ClockCfg& c = cfg.clocks[index];
-  ScanHit hit;
-  if (!scanForMac(c.mac, BLE_SCAN_MS, hit)) {
-    errOut = "not found (scan)";
-    rssiOut = 0;
-    return false;
+class DiscoverScanCallbacks : public NimBLEScanCallbacks {
+ public:
+  std::vector<ScanHit>* hits = nullptr;
+  void onResult(const NimBLEAdvertisedDevice* d) override {
+    if (!d || !hits) return;
+    String name = d->haveName() ? String(d->getName().c_str()) : String("");
+    String low = name;
+    low.toLowerCase();
+    if (low.indexOf("lywsd02") < 0) return;
+    String m = normalizeMac(String(d->getAddress().toString().c_str()));
+    for (size_t i = 0; i < hits->size(); i++) {
+      if ((*hits)[i].mac == m) return;
+    }
+    ScanHit h;
+    h.mac = m;
+    h.name = name;
+    h.rssi = d->getRSSI();
+    h.connectable = d->isConnectable();
+    h.addr = d->getAddress();
+    hits->push_back(h);
   }
+};
+
+// One global scan collecting every LYWSD02 advertising nearby.
+static bool scanForAllClocks(uint32_t scanMs, std::vector<ScanHit>& hits) {
+  initBle();
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  scan->clearResults();
+  DiscoverScanCallbacks cb;
+  cb.hits = &hits;
+  scan->setScanCallbacks(&cb, false);
+  scan->start(scanMs, false, true);
+  uint32_t t0 = millis();
+  while (scan->isScanning() && millis() - t0 < scanMs + 1000) {
+    delay(10);
+    M5.update();
+  }
+  if (scan->isScanning()) scan->stop();
+  scan->setScanCallbacks(nullptr, false);
+  return !hits.empty();
+}
+
+// One sync attempt using an already-discovered device (connect + write).
+static bool syncClockWithHit(uint8_t index, const ScanHit& hit, time_t now, int tzHours, String& errOut, int& rssiOut) {
+  ClockCfg& c = cfg.clocks[index];
   rssiOut = hit.rssi;
   Serial.printf("[BLE] %s found rssi=%d connectable=%d\n", c.mac.c_str(), hit.rssi, hit.connectable);
 
-  NimBLEClient* client = NimBLEDevice::createClient();
+  NimBLEClient* client = nullptr;
+  uint32_t tWait = millis();
+  while (!client && millis() - tWait < 3000) {
+    client = NimBLEDevice::createClient();
+    if (!client) {
+      delay(20);
+      M5.update();
+    }
+  }
+  if (!client) {
+    errOut = "ble client busy";
+    Serial.printf("[BLE] %s no free client\n", c.mac.c_str());
+    return false;
+  }
   client->setConnectTimeout(10000);
   bool ok = false;
   if (!client->connect(hit.addr)) {
@@ -528,6 +579,19 @@ static bool syncClockOnce(uint8_t index, time_t now, int tzHours, String& errOut
   return ok;
 }
 
+// One sync attempt for a clock (scan + connect + write).
+// Now is UTC epoch.
+static bool syncClockOnce(uint8_t index, time_t now, int tzHours, String& errOut, int& rssiOut) {
+  ClockCfg& c = cfg.clocks[index];
+  ScanHit hit;
+  if (!scanForMac(c.mac, BLE_SCAN_MS, hit)) {
+    errOut = "not found (scan)";
+    rssiOut = 0;
+    return false;
+  }
+  return syncClockWithHit(index, hit, now, tzHours, errOut, rssiOut);
+}
+
 static void publishStatus();
 static void drawStatusScreen();
 static void wakeScreen();
@@ -559,6 +623,44 @@ static void runSyncMask(uint16_t mask, SyncSource src) {
   Serial.printf("[SYNC] mask=0x%04X now=%ld tz=%d\n", mask, (long)now, tzHours);
   drawStatusScreen();
 
+  bool discover = cfg.autoDiscover && mask == clocksMaskAll();
+  std::vector<ScanHit> hits;
+  if (discover) {
+    setEvent("Scanning clocks");
+    scanForAllClocks(BLE_SCAN_MS, hits);
+    uint8_t before = cfg.clockCount;
+    for (size_t h = 0; h < hits.size(); h++) {
+      bool known = false;
+      for (uint8_t k = 0; k < cfg.clockCount; k++) {
+        if (cfg.clocks[k].mac == hits[h].mac) { known = true; break; }
+      }
+      if (known) continue;
+      if (cfg.clockCount >= MAX_CLOCKS) {
+        Serial.println("[DISCOVER] max clocks reached, ignoring extra device");
+        continue;
+      }
+      ClockCfg& c = cfg.clocks[cfg.clockCount];
+      String nm = hits[h].name;
+      nm.trim();
+      if (!nm.length()) {
+        String tag = hits[h].mac.substring(15);
+        tag.toUpperCase();
+        nm = String("LYWSD02 ") + tag;
+      }
+      c.label = nm;
+      c.mac = hits[h].mac;
+      c.offset30 = false;
+      c.unit = -1;
+      Serial.printf("[DISCOVER] new clock %s (%s) rssi=%d\n", c.label.c_str(), c.mac.c_str(), hits[h].rssi);
+      cfg.clockCount++;
+      setEvent(String("New clock: ") + c.label);
+    }
+    if (cfg.clockCount != before) saveConfig();
+    mask = clocksMaskAll();
+    Serial.printf("[DISCOVER] %u LYWSD02 seen, %u configured\n", (unsigned)hits.size(), cfg.clockCount);
+    setEvent(String(sourceLabel(src)) + " in progress");
+  }
+
   int okCount = 0, failCount = 0;
   for (uint8_t i = 0; i < cfg.clockCount; i++) {
     if (!(mask & (1u << i))) continue;
@@ -566,12 +668,32 @@ static void runSyncMask(uint16_t mask, SyncSource src) {
     bool ok = false;
     String err;
     int rssi = 0;
-    for (int attempt = 1; attempt <= 3 && !ok; attempt++) {
-      err = "";
-      ok = syncClockOnce(i, now, tzHours, err, rssi);
-      if (!ok) {
-        Serial.printf("[SYNC] %s attempt %d failed: %s\n", cfg.clocks[i].label.c_str(), attempt, err.c_str());
-        delay(800);
+    if (discover) {
+      const ScanHit* ph = nullptr;
+      for (size_t h = 0; h < hits.size(); h++) {
+        if (hits[h].mac == cfg.clocks[i].mac) { ph = &hits[h]; break; }
+      }
+      if (!ph) {
+        err = "not found (scan)";
+        rssi = 0;
+      } else {
+        for (int attempt = 1; attempt <= 3 && !ok; attempt++) {
+          err = "";
+          ok = syncClockWithHit(i, *ph, now, tzHours, err, rssi);
+          if (!ok) {
+            Serial.printf("[SYNC] %s attempt %d failed: %s\n", cfg.clocks[i].label.c_str(), attempt, err.c_str());
+            delay(800);
+          }
+        }
+      }
+    } else {
+      for (int attempt = 1; attempt <= 3 && !ok; attempt++) {
+        err = "";
+        ok = syncClockOnce(i, now, tzHours, err, rssi);
+        if (!ok) {
+          Serial.printf("[SYNC] %s attempt %d failed: %s\n", cfg.clocks[i].label.c_str(), attempt, err.c_str());
+          delay(800);
+        }
       }
     }
     st.hasResult = true;
@@ -971,13 +1093,14 @@ static String buildPortalPage() {
 <label>Auto sync times (HH:MM, comma separated) <input name="syncTimes" value="%%SYNC_TIMES%%" placeholder="03:00, 15:00"></label>
 <fieldset><legend>Auto sync days</legend><input type="hidden" name="daysSet" value="1"><div class="days">%%DAYS%%</div></fieldset>
 <label class="cb"><input type="checkbox" name="sleep" %%SLEEP%%> Deep sleep between scheduled syncs (battery mode; web/MQTT only during wake windows)</label>
+<label class="cb"><input type="checkbox" name="autodisc" %%AUTODISC%%> Auto-discover all LYWSD02 before each sync (adds new clocks automatically)</label>
 <label>MQTT base topic (default lywsd02; topics = base/zone/sync and base/zone/status) <input name="mbase" value="%%MBASE%%" placeholder="lywsd02"></label>
 <label>MQTT host (empty = disabled) <input name="mh" value="%%MH%%"></label>
 <label>MQTT port <input name="mp" value="%%MP%%"></label>
 <label>MQTT user <input name="mu" value="%%MU%%"></label>
 <label>MQTT password (empty = unchanged) <input type="password" name="mpw" placeholder="unchanged"></label>
-<label>OTA password (empty = unchanged; set it to enable HTTP OTA) <input type="password" name="otapw" placeholder="unchanged"></label>
-<label class="cb"><input type="checkbox" name="otaclear"> Disable HTTP OTA (clear the OTA password)</label>
+<label class="cb"><input type="checkbox" name="otaprotect" %%OTAPROTECT%%> Protect HTTP OTA with a password</label>
+<label>OTA password (optional; empty = unchanged) <input type="password" name="otapw" placeholder="unchanged"></label>
 <h3>Clocks</h3>
 <p id="hint" class="hint">No clocks configured yet: run the 30 s BLE scan and detected LYWSD02 clocks are added automatically. You can also add one manually.</p>
 <div id="clocks">%%CLOCKS%%</div>
@@ -1078,6 +1201,8 @@ renumber();
   page.replace("%%SYNC_TIMES%%", htmlEscape(cfg.syncTimes));
   page.replace("%%DAYS%%", daysHtml);
   page.replace("%%SLEEP%%", cfg.sleepEnabled ? " checked" : "");
+  page.replace("%%AUTODISC%%", cfg.autoDiscover ? " checked" : "");
+  page.replace("%%OTAPROTECT%%", cfg.otaPass.length() ? " checked" : "");
   page.replace("%%MBASE%%", htmlEscape(cfg.mqttBase));
   page.replace("%%MH%%", htmlEscape(cfg.mqttHost));
   page.replace("%%MP%%", String(cfg.mqttPort));
@@ -1101,9 +1226,9 @@ static void handleOtaUpload() {
     otaDenied = false;
     otaAccepted = false;
     otaBegun = false;
-    if (cfg.otaPass.length() == 0 || !webServer.hasArg("otapass") || webServer.arg("otapass") != cfg.otaPass) {
+    if (cfg.otaPass.length() > 0 && (!webServer.hasArg("otapass") || webServer.arg("otapass") != cfg.otaPass)) {
       otaDenied = true;
-      Serial.println("[OTA] refused: bad password or OTA disabled");
+      Serial.println("[OTA] refused: bad password");
       return;
     }
     if (syncBusy) {
@@ -1147,7 +1272,7 @@ static void handleOtaComplete() {
     delay(800);
     ESP.restart();
   } else if (otaDenied) {
-    webServer.send(403, "text/plain", "OTA disabled or bad password");
+    webServer.send(403, "text/plain", "Bad OTA password");
   } else {
     webServer.send(400, "text/plain", "OTA failed");
   }
@@ -1189,6 +1314,7 @@ static void handlePortalSave() {
     cfg.syncDays = daysMask;
   }
   cfg.sleepEnabled = webServer.hasArg("sleep");
+  cfg.autoDiscover = webServer.hasArg("autodisc");
   if (mbase.length()) {
     String b = slugify(mbase);
     cfg.mqttBase = (b == "zone" && mbase != "zone") ? String("lywsd02") : b;
@@ -1198,8 +1324,14 @@ static void handlePortalSave() {
   if (port > 0 && port < 65536) cfg.mqttPort = (uint16_t)port;
   cfg.mqttUser = mu;
   if (mpw.length()) cfg.mqttPass = mpw;
-  if (webServer.hasArg("otaclear")) cfg.otaPass = "";
-  else if (otapw.length()) cfg.otaPass = otapw;
+  if (!webServer.hasArg("otaprotect")) {
+    cfg.otaPass = "";
+  } else if (otapw.length()) {
+    cfg.otaPass = otapw;
+  } else if (cfg.otaPass.length() == 0) {
+    webServer.send(400, "text/plain", "Enter an OTA password or uncheck OTA protection.");
+    return;
+  }
 
   cfg.clockCount = 0;
   for (int i = 0; i < MAX_CLOCKS; i++) {

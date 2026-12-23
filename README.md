@@ -8,6 +8,7 @@ du M5StickC Plus / Plus2, d'après le protocole de <https://saso5.github.io/LYWS
 - Au boot : Wi-Fi + SNTP (fuseau réglable dans le portail, défaut Europe/Paris), puis synchro de toutes les horloges configurées.
 - Synchro automatique : heures configurables dans la page web (liste `HH:MM` séparée par des virgules, défaut **03:00**, heure locale) et **jours de la semaine** (cases Lun→Dim, tous cochés par défaut), totalement autonome.
 - **Deep sleep optionnel** (case « Deep sleep between scheduled syncs ») : le stick dort entre deux créneaux, se réveille par timer RTC, fait SNTP + la synchro planifiée, publie le statut MQTT puis se rendort. En mode réveil timer : pas d'allumage d'écran, pas de jingle. Le prochain créneau est recalculé après SNTP à partir des jours + heures cochés (pas de `mktime`, IRAM contrainte). En deep sleep : pas de page web ni de commande MQTT en direct (seulement pendant les fenêtres d'éveil) ; réveil manuel par le bouton alimentation (Plus2, GPIO35). Une fenêtre de 5 min reste éveillée après un boot hors timer (reset / bouton).
+- **Auto-découverte** (case « Auto-discover all LYWSD02 before each sync », désactivée par défaut) : avant chaque synchro complète (boot, créneau, bouton A, MQTT `all`), un scan BLE global de 30 s collecte tous les LYWSD02 qui s'annoncent, ajoute les nouveaux à la config (nom + MAC, unité « do not change ») et **sauvegarde la NVS** ; les horloges configurées mais absentes du scan passent KO « not found (scan) ». Les 10 horloges max restent la limite. Effet de bord : une horloge retirée de la liste revient au prochain scan, et une horloge d'un voisin à portée serait ajoutée.
 - Bouton **A** : synchro manuelle ; l'écran s'allume, affiche la progression (« Manual synchronization in progress », OK/KO + RSSI par horloge) puis « Synchronization complete » avec **jingle item-get Zelda** (buzzer du Plus2 uniquement), puis l'écran s'éteint après 15 s.
 - Synchro déclenchée par **MQTT** ou par le bouton **Sync now** de la page web : même séquence, avec « Synchronization via MQTT in progress » / « Web synchronization in progress » ; l'écran s'allume et s'éteint tout seul.
 - Fin de synchro : **son positif** (jingle Zelda) si toutes les horloges OK ; **son négatif** (descente grave) si au moins une a échoué (écran « Synchronization failed » ou « Synchronization partial X/Y »), ou si aucune horloge n'est configurée (« No clocks configured »).
@@ -16,7 +17,7 @@ du M5StickC Plus / Plus2, d'après le protocole de <https://saso5.github.io/LYWS
 - Maintien de **A au boot** : portail de configuration.
 - Écran M5 (interface en anglais) : IP, heure, résultat par horloge (OK/KO + RSSI + heure de synchro), état MQTT. Au-delà de 5 horloges, l'écran pagine automatiquement (5 par page, 4 s par page). Extinction auto après 15 s sans activité (rallumage par bouton A/B ou événement MQTT).
 - **MQTT** optionnel (désactivé si host vide) : voir la section MQTT ci-dessous.
-- Page web : bouton **Sync now** (déclenche une synchro de toutes les horloges, uniquement en mode normal ; réponse 409 en mode portail / synchro en cours / aucune horloge), champ **Auto sync times**, cases **Auto sync days** et **Deep sleep between scheduled syncs**.
+- Page web : bouton **Sync now** (déclenche une synchro de toutes les horloges, uniquement en mode normal ; réponse 409 en mode portail / synchro en cours / aucune horloge), champ **Auto sync times**, cases **Auto sync days**, **Deep sleep between scheduled syncs** et **Auto-discover all LYWSD02 before each sync**, version du firmware affichée, protection OTA optionnelle.
 - 10 horloges max par stick ; scan BLE 30 s max par horloge avec **arrêt anticipé** dès qu'elle est vue ; retry ×3 par horloge.
 
 ## Protocole BLE (référence)
@@ -48,7 +49,7 @@ En fonctionnement normal (Wi-Fi connecté), la **même page de configuration est
 Exemple de statut :
 
 ~~~json
-{"zone":"salon","fw":"1.10.0","ip":"192.168.x.x","uptime_s":3600,"now":1766520000,"clocks":[{"label":"Salon","mac":"aa:bb:cc:dd:ee:ff","ok":true,"rssi":-62,"last":1766520000}]}
+{"zone":"salon","fw":"1.11.1","ip":"192.168.x.x","uptime_s":3600,"now":1766520000,"clocks":[{"label":"Salon","mac":"aa:bb:cc:dd:ee:ff","ok":true,"rssi":-62,"last":1766520000}]}
 ~~~
 
 ### Commandes MQTT disponibles
@@ -82,30 +83,31 @@ pio run -e m5stickc-plus2 -t upload   # stick branché en USB-C
 - **M5StickC Plus2** : SoC ESP32-PICO-V3-02, 8 Mo flash + 2 Mo PSRAM, écran 135×240 ST7789V2, boutons A/B + bouton alim, IMU MPU6886, micro/buzzer/RTC BM8563, **pas d'AXP192** (alim différente). Variante board locale `boards/m5stickc-plus2.json` (`m5stack_stickc_plus2`, `-DARDUINO_M5STICK_C_PLUS2`) et `fallback_board = board_M5StickCPlus2` forcé dans `setup()` (M5Unified 0.3.1 ne détecte pas toujours la carte). Le firmware n'utilise ni IMU, ni micro, ni PSRAM ; le buzzer du Plus2 est piloté directement en LEDC (GPIO2).
 - Plateforme : pioarduino `55.03.312` (Arduino 3.3.12 / ESP-IDF 5.5), board locale `boards/m5stickc-plus.json` (variante `m5stack_stickc_plus`, `-DARDUINO_M5STICK_C_PLUS` ; le board `m5stick-c` pointe vers un variant supprimé). Tables de partitions OTA locales : `partitions/ota-4m.csv` (Plus : app0/app1 de 0x1C0000) et `partitions/ota-8m.csv` (Plus2 : app0/app1 de 0x300000), NVS 0x9000/0x5000 et otadata 0xe000/0x2000 inchangés.
 - Libs épinglées : M5GFX 0.3.1, NimBLE-Arduino 2.6.1, ArduinoJson 7.4.3, PubSubClient 2.8. **M5Unified 0.3.1 est vendoré dans `lib/M5Unified`** avec l'appel `M5.Rtc.setSystemTimeFromRtc()` commenté : cela retire la référence `mktime()` (897 o d'IRAM) qui faisait déborder `iram0_0_seg` de 360 o (SNTP fait foi pour l'heure).
-- Build vérifié (23/12 21:22), firmware v1.10.0 :
-  - Plus (`m5stick-c`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 81.1 % de l'app0 (1 488 255/1 835 008).
-  - Plus2 (`m5stickc-plus2`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 47.3 % de l'app0 (1 489 007/3 145 728).
-  - v1.9.0 : `strftime()` retiré (formatage manuel par `snprintf`) pour libérer ~2,8 Ko d'IRAM ; deep sleep ESP-IDF. v1.9.1 : lignes horloge vertes/rouges. v1.10.0 : OTA HTTP + partitions OTA (affichage version, case de désactivation OTA).
+- Build vérifié (23/12 21:48), firmware v1.11.1 :
+  - Plus (`m5stick-c`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 81.3 % de l'app0 (1 491 723/1 835 008).
+  - Plus2 (`m5stickc-plus2`) : SUCCESS, RAM 19.7 % (64 568/327 680), Flash 47.4 % de l'app0 (1 492 415/3 145 728).
+  - v1.9.0 : `strftime()` retiré (formatage manuel par `snprintf`) pour libérer ~2,8 Ko d'IRAM ; deep sleep ESP-IDF. v1.9.1 : lignes horloge vertes/rouges. v1.10.0 : OTA HTTP + partitions OTA. v1.11.0 : auto-découverte LYWSD02, OTA sans mot de passe (protection optionnelle). v1.11.1 : attente de libération du client BLE entre deux horloges + garde `createClient()` nullptr (corrige un crash en auto-découverte).
 - Binaires prêts :
-  - Plus : `dist/firmware.bin` (1 520 288 o), `dist/firmware.factory.bin` (1 585 824 o), `dist/partitions.bin` (3 072 o).
-  - Plus2 : `dist/plus2/firmware.bin` (1 521 120 o), `dist/plus2/firmware.factory.bin` (1 586 656 o), `dist/plus2/partitions.bin` (3 072 o).
+  - Plus : `dist/firmware.bin` (1 523 936 o), `dist/firmware.factory.bin` (1 589 472 o), `dist/partitions.bin` (3 072 o).
+  - Plus2 : `dist/plus2/firmware.bin` (1 524 720 o), `dist/plus2/firmware.factory.bin` (1 590 256 o), `dist/plus2/partitions.bin` (3 072 o).
   - **Premier flash (ou reset usine)** : le `.factory.bin` (fusionné bootloader + table OTA + app) à l'offset **0x0**. ⚠️ Il écrit 0xFF sur la NVS (0x9000) → configuration effacée.
   - **Mise à jour 1.9.x → 1.10.0** (NVS conservée) : `write_flash 0x8000 partitions.bin 0x10000 firmware.bin` puis `erase_region 0xe000 0x2000` (otadata). Table de partitions et app remplacées, NVS 0x9000-0xE000 intacte.
   - **Mise à jour 1.10.x** : par HTTP OTA (voir ci-dessous), plus besoin de câble.
   - Sur ce montage USB-série, après `write_flash` le stick peut rester en reset : pulser RTS (ou débrancher/rebrancher) si aucun log n'apparaît.
 - Flasher via un autre PC : `esptool.py --chip esp32 --baud 460800 write_flash 0x0 firmware.factory.bin` pour la première installation (ou `pio run -t upload` depuis la Raspberry, qui utilise le 0x10000 et préserve la NVS).
-- SHA256 Plus : `firmware.bin` = `730d6e8f1f37eef2ccb35befadfedd7bd57f516cf2b70943fc24664a2e5767c0` ; `firmware.factory.bin` = `69ac67a4f990b935233054606b0c9ad05f55dc401fc4831ed4ba3c8da2f69e0c` ; `partitions.bin` = `dd2b067d02ea0db7452f8ade65d8e2717f88246098658bd4342ae355114b6831`.
-- SHA256 Plus2 : `firmware.bin` = `69a21c55807e2c8429ea6eac415af2fa4d29138250af3fad5e012db1ecaca502` ; `firmware.factory.bin` = `ccd8bd2795431e540b56fc51d8c37321cb27dcf71dd6c919df3d2c0c0dc50279` ; `partitions.bin` = `a67752ec6219ff63f32ee2416bfa0005ed34d0e6dba59a36eba21f6c666319c5`.
+- SHA256 Plus : `firmware.bin` = `89265c28cb3cb2b8f33cbab0e78199c3446874831d4a279bb30a83deff518047` ; `firmware.factory.bin` = `5f7bd1af43b9de6cbc3fee1ce8c3be2d679251004e98cdd54851a727ff1ecb67` ; `partitions.bin` = `dd2b067d02ea0db7452f8ade65d8e2717f88246098658bd4342ae355114b6831`.
+- SHA256 Plus2 : `firmware.bin` = `62785de67b453963d3a98a193e484a272bc6f2eeeb2c4f68b83b029731ee0976` ; `firmware.factory.bin` = `c402949b897378b7ef2e203362a77a3a26fcbd3e853ab71dc15e390c2c6ffcdc` ; `partitions.bin` = `a67752ec6219ff63f32ee2416bfa0005ed34d0e6dba59a36eba21f6c666319c5`.
 
 ## HTTP OTA (v1.10.0+)
 
-- **Activer** : renseigner « OTA password » dans la page web, puis « Save and restart ». Sans mot de passe, `/update` répond **403** (OTA désactivée). La case « Disable HTTP OTA » efface le mot de passe.
-- **Mettre à jour** : section « Firmware update (HTTP OTA) » de la page (mot de passe + `firmware.bin`), ou :
+- **Par défaut** : OTA **ouverte sur le LAN**, sans mot de passe (champ vide). La protection est optionnelle : cocher « Protect HTTP OTA with a password » + renseigner le mot de passe, puis « Save and restart ». Si protégée, un mauvais mot de passe (ou absent) donne **403** ; décocher la case efface le mot de passe.
+- **Mettre à jour** : section « Firmware update (HTTP OTA) » de la page (champ mot de passe vide si non protégée + `firmware.bin`), ou :
   ~~~bash
-  curl -F "otapass=MOTDEPASSE" -F "fw=@dist/plus2/firmware.bin" http://<ip>/update
+  curl -F "fw=@dist/plus2/firmware.bin" http://<ip>/update                      # OTA ouverte
+  curl -F "otapass=MOTDEPASSE" -F "fw=@dist/plus2/firmware.bin" http://<ip>/update  # OTA protégée
   ~~~
   L'ordre des champs multipart compte : `otapass` avant `fw`.
-- Le stick écrit dans le slot inactif (`app0`/`app1`), vérifie l'image, redémarre et **conserve la NVS**. Réponse 200 « Firmware updated. Rebooting... » ; 403 mauvais mot de passe / OTA désactivée ; 400 échec.
+- Le stick écrit dans le slot inactif (`app0`/`app1`), vérifie l'image, redémarre et **conserve la NVS**. Réponse 200 « Firmware updated. Rebooting... » ; 403 mauvais mot de passe (si protégée) ; 400 échec.
 - HTTP en clair : à réserver au LAN. En deep sleep, OTA seulement pendant une fenêtre d'éveil.
 
 ## Notes terrain
@@ -115,6 +117,8 @@ pio run -e m5stickc-plus2 -t upload   # stick branché en USB-C
 - Hors deep sleep : alimenter en USB en continu (la batterie interne 120 mAh ne tient pas 24 h). En deep sleep, une 18650 (HAT 18650C) devient utile.
 - Deep sleep testé le 23/12 20:36-20:41 sur le Plus2 (créneaux 20:36/20:39, sleep activé) : sleep 130 s → réveil à l'heure, synchro silencieuse, prochain réveil calculé à 86 159 s (≈ 24 h). Config restaurée ensuite (03:00, tous les jours, sleep désactivé). Courant de veille réel non mesuré.
 - **OTA HTTP testée le 23/12 21:27 sur le Plus2** : upload de `firmware.bin` 1 521 120 o en 12,7 s → HTTP 200 → reboot → `[OTA] written 1521120 bytes, OK` → config rechargée (`zone=Home clocks=4`), NVS conservée, page v1.10.0 ; mauvais mot de passe → 403.
+- **Auto-découverte testée le 23/12 21:40-21:51 sur le Plus2** : avec `74D6` retirée de la config, le scan global en a vu 5 et l'a ré-ajoutée + a ajouté l'inconnue `3f:5b:7d:81:1d:1e` (5 horloges en config désormais). La v1.11.0 plantait (`StoreProhibited`, `Unable to create client; already at max: 1`) car `deleteClient()` libère le client de façon asynchrone ; v1.11.1 attend un slot libre (3 s max) et vérifie le nullptr → 5 horloges synchronisées sans crash. ⚠️ L'auto-découverte ré-ajoute toute horloge retirée et ajoute tout LYWSD02 à portée.
+- **OTA sans mot de passe testée le 23/12 21:50** (protection désactivée) : `curl -F fw=@...` → 200 en 12,7 s → reboot v1.11.1, config conservée.
 - En deep sleep (Plus2), le réveil manuel se fait par le bouton alimentation (GPIO35). Sur le Plus (AXP192), le timer fonctionne mais le bouton n'est pas armé comme source de réveil par M5Unified.
 - Si le Wi-Fi échoue au boot, le stick bascule automatiquement sur le portail de configuration.
 - Identifiant de build : voir `firmware.bin` généré et le champ `fw` du statut MQTT.
