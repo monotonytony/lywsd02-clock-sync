@@ -8,7 +8,8 @@
  *            uint32 LE epoch UTC (+1800 s if offset30) + int8 timezone hours
  *   unit     ebe0ccbe-7a0a-4b0c-8a1a-6ff2997da3a6  write 1 byte: 0=C, 1=F
  *
- * Standalone: Wi-Fi + SNTP (Europe/Paris), daily sync at 03:00, button A manual.
+ * Standalone: Wi-Fi + SNTP (Europe/Paris), weekday-aware auto sync times
+ * (default 03:00), optional deep sleep between scheduled syncs, button A manual.
  * MQTT (optional): publish status on lywsd02/<zone>/status,
  *                  subscribe sync commands on lywsd02/<zone>/sync.
  * Config: hold button A at boot, or hold button B >=3 s, or first boot ->
@@ -25,9 +26,10 @@
 #include <NimBLEDevice.h>
 #include <time.h>
 #include <vector>
+#include <esp_sleep.h>
 
 // ---------------- constants ----------------
-static const char* FW_VERSION = "1.8.1";
+static const char* FW_VERSION = "1.9.0";
 static const char* TZ_DEFAULT = "CET-1CEST,M3.5.0,M10.5.0/3";  // Europe/Paris
 static const time_t MIN_VALID_EPOCH = 1700000000;
 
@@ -55,6 +57,8 @@ struct Config {
   String zone = "zone";
   String tz = TZ_DEFAULT;  // POSIX TZ (reglable dans le portail)
   String syncTimes = "03:00";  // heures de synchro auto, HH:MM separees par des virgules
+  uint8_t syncDays = 0x7F;  // bits tm_wday : 0=dimanche ... 6=samedi
+  bool sleepEnabled = false;  // deep sleep entre deux synchros planifiees
   String mqttBase = "lywsd02";  // prefixe des topics : <base>/<zone>/sync|status
   String mqttHost;
   uint16_t mqttPort = 1883;
@@ -98,6 +102,9 @@ static uint32_t lastSchedKey = 0xFFFFFFFF;
 static uint32_t lastDrawMs = 0;
 static String lastEvent = "Booting";
 static String apSsid;
+static bool wokeFromTimer = false;
+static bool silentWake = false;  // reveil timer : pas d'ecran, pas de jingle
+static uint32_t stayAwakeUntilMs = 0;  // apres un reveil bouton / reset : fenetre de 5 min
 
 // ---------------- helpers ----------------
 static String normalizeMac(String s) {
@@ -180,6 +187,77 @@ static bool matchesSyncTime(int h, int m) {
   return false;
 }
 
+static bool matchesSyncDay(int wday) {
+  if (wday < 0 || wday > 6) return false;
+  return (cfg.syncDays & (1u << wday)) != 0;
+}
+
+// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+// Avoids mktime(), which is unavailable here (IRAM budget after the M5Unified patch).
+static int64_t daysFromCivil(int y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const int64_t era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (153u * (m + (m > 2 ? -3 : 9)) + 2u) / 5u + d - 1u;
+  const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return era * 146097LL + (int64_t)doe - 719468LL;
+}
+
+// UTC offset (seconds east of UTC) in effect at epoch t, from the POSIX TZ.
+static int32_t tzOffsetAt(time_t t) {
+  struct tm lt, gt;
+  localtime_r(&t, &lt);
+  gmtime_r(&t, &gt);
+  int64_t ls = daysFromCivil(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday) * 86400LL +
+               lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec;
+  int64_t gs = daysFromCivil(gt.tm_year + 1900, gt.tm_mon + 1, gt.tm_mday) * 86400LL +
+               gt.tm_hour * 3600 + gt.tm_min * 60 + gt.tm_sec;
+  return (int32_t)(ls - gs);
+}
+
+// Local wall-clock date (from `date`) at h:m -> epoch, DST handled by re-reading the offset.
+static time_t localDateTimeToEpoch(const struct tm& date, int h, int m) {
+  int64_t localSecs = daysFromCivil(date.tm_year + 1900, date.tm_mon + 1, date.tm_mday) * 86400LL +
+                      h * 3600 + m * 60;
+  int32_t off = tzOffsetAt(time(nullptr));
+  time_t cand = (time_t)(localSecs - off);
+  off = tzOffsetAt(cand);
+  return (time_t)(localSecs - off);
+}
+
+// Next scheduled sync strictly after now+60 s, over the enabled weekdays.
+static bool nextSyncEpoch(time_t now, time_t& out) {
+  if (cfg.syncDays == 0) return false;
+  struct tm today;
+  localtime_r(&now, &today);
+  time_t noonToday = localDateTimeToEpoch(today, 12, 0);
+  time_t best = 0;
+  for (int add = 0; add <= 7; add++) {
+    time_t de = (time_t)((int64_t)noonToday + (int64_t)add * 86400LL);
+    struct tm d;
+    localtime_r(&de, &d);
+    if (!matchesSyncDay(d.tm_wday)) continue;
+    String s = cfg.syncTimes;
+    int start = 0;
+    while (start < (int)s.length()) {
+      int comma = s.indexOf(',', start);
+      if (comma < 0) comma = s.length();
+      String tok = s.substring(start, comma);
+      tok.trim();
+      if (tok.length() == 5 && tok.charAt(2) == ':') {
+        int h = tok.substring(0, 2).toInt();
+        int mi = tok.substring(3, 5).toInt();
+        time_t cand = localDateTimeToEpoch(d, h, mi);
+        if (cand >= now + 60 && (best == 0 || cand < best)) best = cand;
+      }
+      start = comma + 1;
+    }
+  }
+  if (best == 0) return false;
+  out = best;
+  return true;
+}
+
 static uint16_t clocksMaskAll() {
   return cfg.clockCount >= 16 ? 0xFFFF : (uint16_t)((1u << cfg.clockCount) - 1u);
 }
@@ -205,7 +283,15 @@ static String fmtLocalTime(time_t t, const char* fmt) {
   struct tm lt;
   localtime_r(&t, &lt);
   char buf[32];
-  strftime(buf, sizeof(buf), fmt, &lt);
+  // Hand-rolled formats: strftime costs ~2.8 KB of IRAM on this firmware.
+  if (!strcmp(fmt, "%Y-%m-%d %H:%M:%S")) {
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d", lt.tm_year + 1900, lt.tm_mon + 1,
+             lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec);
+  } else if (!strcmp(fmt, "%H:%M:%S")) {
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
+  } else {
+    snprintf(buf, sizeof(buf), "%02d:%02d", lt.tm_hour, lt.tm_min);
+  }
   return String(buf);
 }
 
@@ -244,6 +330,9 @@ static void loadConfig() {
   if (cfg.tz.length() == 0) cfg.tz = TZ_DEFAULT;
   cfg.syncTimes = doc["syncTimes"] | "03:00";
   if (cfg.syncTimes.length() == 0) cfg.syncTimes = "03:00";
+  cfg.syncDays = (uint8_t)(doc["syncDays"] | 0x7F);
+  if (cfg.syncDays == 0 || cfg.syncDays > 0x7F) cfg.syncDays = 0x7F;
+  cfg.sleepEnabled = doc["sleep"] | false;
   cfg.mqttBase = doc["mqttBase"] | "lywsd02";
   if (cfg.mqttBase.length() == 0) cfg.mqttBase = "lywsd02";
   cfg.mqttBase = slugify(cfg.mqttBase);
@@ -278,6 +367,8 @@ static void saveConfig() {
   doc["zone"] = cfg.zone;
   doc["tz"] = cfg.tz;
   doc["syncTimes"] = cfg.syncTimes;
+  doc["syncDays"] = cfg.syncDays;
+  doc["sleep"] = cfg.sleepEnabled;
   doc["mqttBase"] = cfg.mqttBase;
   doc["mqttHost"] = cfg.mqttHost;
   doc["mqttPort"] = cfg.mqttPort;
@@ -493,15 +584,15 @@ static void runSyncMask(uint16_t mask, SyncSource src) {
   if (failCount == 0) {
     setEvent("Synchronization complete");
     drawStatusScreen();
-    playCompletionJingle();
+    if (!silentWake) playCompletionJingle();
   } else if (okCount == 0) {
     setEvent("Synchronization failed");
     drawStatusScreen();
-    playFailureJingle();
+    if (!silentWake) playFailureJingle();
   } else {
     setEvent(String("Synchronization partial ") + okCount + "/" + (okCount + failCount));
     drawStatusScreen();
-    playFailureJingle();
+    if (!silentWake) playFailureJingle();
   }
   syncBusy = false;
 }
@@ -639,6 +730,38 @@ static void mqttLoop() {
   mqttClient.loop();
 }
 
+// Optional battery mode: sleep until the next scheduled (day + time) slot.
+// Not called while the portal is active, during a sync, or during the awake grace window.
+static void maybeEnterDeepSleep() {
+  if (!cfg.sleepEnabled || !normalMode || cfg.clockCount == 0) return;
+  if (syncBusy || pendingSyncMask) return;
+
+  time_t now = time(nullptr);
+  uint64_t sleepUs = 0;
+  if (now < MIN_VALID_EPOCH) {
+    // SNTP failed: retry soon instead of sleeping for a whole week.
+    sleepUs = 900ULL * 1000000ULL;
+  } else {
+    if (!bootSynced) return;
+    if (millis() < stayAwakeUntilMs) return;
+    time_t next = 0;
+    if (!nextSyncEpoch(now, next)) return;
+    int64_t delta = (int64_t)next - (int64_t)now;
+    if (delta < 5) delta = 5;
+    sleepUs = (uint64_t)delta * 1000000ULL;
+  }
+
+  Serial.printf("[SLEEP] deep sleep for %llu s\n", (unsigned long long)(sleepUs / 1000000ULL));
+  if (mqttClient.connected()) mqttClient.disconnect();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  screenAwake = false;
+  M5.Display.setBrightness(0);
+  stayAwakeUntilMs = millis() + 60000UL;
+  M5.Power.deepSleep(sleepUs, true);
+  Serial.println("[SLEEP] deep sleep returned");
+}
+
 // ---------------- display ----------------
 static void drawStatusScreen() {
   auto& d = M5.Display;
@@ -705,6 +828,7 @@ static void drawStatusScreen() {
 
 static void wakeScreen() {
   lastActivityMs = millis();
+  if (silentWake) return;
   if (!screenAwake) {
     screenAwake = true;
     M5.Display.setBrightness(SCREEN_BRIGHTNESS);
@@ -810,10 +934,21 @@ static String buildPortalPage() {
     tzOptions += String("<option value=\"") + htmlEscape(cfg.tz) + "\" selected>Custom: " + htmlEscape(cfg.tz) + "</option>";
   }
 
+  static const struct { int wday; const char* name; } dayList[] = {
+    {1, "Monday"}, {2, "Tuesday"}, {3, "Wednesday"}, {4, "Thursday"},
+    {5, "Friday"}, {6, "Saturday"}, {0, "Sunday"},
+  };
+  String daysHtml;
+  for (size_t i = 0; i < sizeof(dayList) / sizeof(dayList[0]); i++) {
+    bool on = (cfg.syncDays & (1u << dayList[i].wday)) != 0;
+    daysHtml += String("<label class=\"cb\"><input type=\"checkbox\" name=\"d") + dayList[i].wday + "\"" +
+                 (on ? " checked" : "") + "> " + dayList[i].name + "</label>";
+  }
+
   String page = R"HTML(<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LYWSD02 setup</title>
-<style>body{font-family:sans-serif;margin:16px;max-width:560px}label{display:block;margin:8px 0}input[type=text],input[type=password],input:not([type]){width:100%;padding:8px;box-sizing:border-box}fieldset{margin:14px 0;border:1px solid #999}button{padding:10px 18px;margin-top:10px}.cb{display:flex;gap:8px;align-items:center}pre{white-space:pre-wrap;font-size:13px}details{margin:12px 0}summary{cursor:pointer}.hint{color:#555;font-size:14px}.del{background:#eee}</style>
+<style>body{font-family:sans-serif;margin:16px;max-width:560px}label{display:block;margin:8px 0}input[type=text],input[type=password],input:not([type]){width:100%;padding:8px;box-sizing:border-box}fieldset{margin:14px 0;border:1px solid #999}button{padding:10px 18px;margin-top:10px}.cb{display:flex;gap:8px;align-items:center}pre{white-space:pre-wrap;font-size:13px}details{margin:12px 0}summary{cursor:pointer}.hint{color:#555;font-size:14px}.del{background:#eee}.days{display:flex;flex-wrap:wrap;gap:6px 14px}.days .cb{margin:0}</style>
 </head><body>
 <h2>LYWSD02 &ndash; setup</h2>
 <p><button type="button" id="syncBtn" onclick="syncNow()">Sync now</button><span id="syncInfo"></span></p>
@@ -823,6 +958,8 @@ static String buildPortalPage() {
 <label>Zone (name) <input name="zone" value="%%ZONE%%"></label>
 <label>Time zone <select name="tz">%%TZ%%</select></label>
 <label>Auto sync times (HH:MM, comma separated) <input name="syncTimes" value="%%SYNC_TIMES%%" placeholder="03:00, 15:00"></label>
+<fieldset><legend>Auto sync days</legend><input type="hidden" name="daysSet" value="1"><div class="days">%%DAYS%%</div></fieldset>
+<label class="cb"><input type="checkbox" name="sleep" %%SLEEP%%> Deep sleep between scheduled syncs (battery mode; web/MQTT only during wake windows)</label>
 <label>MQTT base topic (default lywsd02; topics = base/zone/sync and base/zone/status) <input name="mbase" value="%%MBASE%%" placeholder="lywsd02"></label>
 <label>MQTT host (empty = disabled) <input name="mh" value="%%MH%%"></label>
 <label>MQTT port <input name="mp" value="%%MP%%"></label>
@@ -918,6 +1055,8 @@ renumber();
   page.replace("%%ZONE%%", htmlEscape(cfg.zone));
   page.replace("%%TZ%%", tzOptions);
   page.replace("%%SYNC_TIMES%%", htmlEscape(cfg.syncTimes));
+  page.replace("%%DAYS%%", daysHtml);
+  page.replace("%%SLEEP%%", cfg.sleepEnabled ? " checked" : "");
   page.replace("%%MBASE%%", htmlEscape(cfg.mqttBase));
   page.replace("%%MH%%", htmlEscape(cfg.mqttHost));
   page.replace("%%MP%%", String(cfg.mqttPort));
@@ -953,6 +1092,18 @@ static void handlePortalSave() {
   if (zone.length()) cfg.zone = zone;
   if (tz.length()) cfg.tz = tz;
   cfg.syncTimes = sanitizeSyncTimes(stimes);
+  if (webServer.hasArg("daysSet")) {
+    uint8_t daysMask = 0;
+    for (int d = 0; d < 7; d++) {
+      if (webServer.hasArg("d" + String(d))) daysMask |= (uint8_t)(1u << d);
+    }
+    if (daysMask == 0) {
+      webServer.send(400, "text/plain", "Select at least one weekday.");
+      return;
+    }
+    cfg.syncDays = daysMask;
+  }
+  cfg.sleepEnabled = webServer.hasArg("sleep");
   if (mbase.length()) {
     String b = slugify(mbase);
     cfg.mqttBase = (b == "zone" && mbase != "zone") ? String("lywsd02") : b;
@@ -1093,8 +1244,15 @@ void setup() {
   m5cfg.fallback_board = m5gfx::board_t::board_M5StickCPlus2;
 #endif
   M5.begin(m5cfg);
+  wokeFromTimer = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER);
+  silentWake = wokeFromTimer;  // scheduled wake: stay dark and quiet
+  if (!wokeFromTimer) stayAwakeUntilMs = millis() + 300000UL;  // button/reset: 5 min awake
   M5.Display.setRotation(1);
   M5.Display.setBrightness(SCREEN_BRIGHTNESS);
+  if (silentWake) {
+    screenAwake = false;
+    M5.Display.setBrightness(0);
+  }
   M5.Display.setTextSize(1);
   M5.Display.fillScreen(TFT_BLACK);
   M5.Display.setCursor(4, 20);
@@ -1149,9 +1307,13 @@ void loop() {
     requestPortalAndRestart();
   }
   if (M5.BtnB.wasPressed()) {
+    silentWake = false;
+    stayAwakeUntilMs = millis() + 300000UL;
     wakeScreen();
   }
   if (M5.BtnA.wasPressed()) {
+    silentWake = false;
+    stayAwakeUntilMs = millis() + 300000UL;
     wakeScreen();
     pendingSyncMask |= clocksMaskAll();
     pendingSource = SRC_MANUAL;
@@ -1168,7 +1330,7 @@ void loop() {
     struct tm lt;
     localtime_r(&now, &lt);
     uint32_t schedKey = (uint32_t)lt.tm_yday * 1440UL + (uint32_t)lt.tm_hour * 60UL + (uint32_t)lt.tm_min;
-    if (matchesSyncTime(lt.tm_hour, lt.tm_min) && schedKey != lastSchedKey) {
+    if (matchesSyncDay(lt.tm_wday) && matchesSyncTime(lt.tm_hour, lt.tm_min) && schedKey != lastSchedKey) {
       lastSchedKey = schedKey;
       pendingSyncMask |= clocksMaskAll();
       pendingSource = SRC_DAILY;
@@ -1205,5 +1367,6 @@ void loop() {
 
   screenSleepTick();
   drawFrameUpdater();
+  maybeEnterDeepSleep();
   delay(10);
 }
